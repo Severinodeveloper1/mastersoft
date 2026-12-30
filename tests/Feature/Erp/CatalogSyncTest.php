@@ -8,6 +8,7 @@ use App\Models\Category;
 use App\Models\Product;
 use App\Models\User;
 use App\Services\Erp\CatalogSync;
+use App\Services\Erp\ImageMirror;
 use Closure;
 use Filament\Notifications\Notification;
 use Illuminate\Console\Scheduling\Schedule;
@@ -657,9 +658,11 @@ class CatalogSyncTest extends TestCase
     public function test_admin_product_list_shows_the_erp_image(): void
     {
         $this->actingAsSuperAdmin();
-        Product::factory()->create(['external_image_urls' => ['https://erp.test/img/axe.webp']]);
+        $url = 'https://erp.test/img/axe.webp';
+        Product::factory()->create(['external_image_urls' => [$url]])
+            ->forceFill(['erp_image_paths' => [ImageMirror::key($url) => 'erp-images/axe.webp']])->save();
 
-        Livewire::test(ListProducts::class)->assertSee('https://erp.test/img/axe.webp', false);
+        Livewire::test(ListProducts::class)->assertSee('/storage/erp-images/axe.webp', false);
     }
 
     public function test_admin_sync_reports_an_unexpected_error_as_a_notification(): void
@@ -718,16 +721,19 @@ class CatalogSyncTest extends TestCase
     public function test_store_shows_erp_images_before_admin_uploads(): void
     {
         Storage::fake('public');
-        $product = Product::factory()->create(['external_image_urls' => ['https://erp.test/img/a.webp']]);
+        $url = 'https://erp.test/img/a.webp';
+        $product = Product::factory()->create(['external_image_urls' => [$url]]);
+        $product->forceFill(['erp_image_paths' => [ImageMirror::key($url) => 'erp-images/a.webp']])->save();
+        $local = Storage::disk('public')->url('erp-images/a.webp');
         $product->addMedia(UploadedFile::fake()->image('manual.jpg'))->toMediaCollection('images', 'public');
 
         $urls = $product->fresh()->imageUrls();
 
-        $this->assertSame('https://erp.test/img/a.webp', $urls[0]);
+        $this->assertSame($local, $urls[0]);
         $this->assertCount(2, $urls);
-        $this->assertSame('https://erp.test/img/a.webp', $product->fresh()->primaryImageUrl());
-        $this->get(route('products.show', $product))->assertOk()->assertSee('https://erp.test/img/a.webp', false);
-        $this->get(route('store.index'))->assertOk()->assertSee('https://erp.test/img/a.webp', false);
+        $this->assertSame($local, $product->fresh()->primaryImageUrl());
+        $this->get(route('products.show', $product))->assertOk()->assertSee($local, false);
+        $this->get(route('store.index'))->assertOk()->assertSee($local, false);
     }
 
     /**

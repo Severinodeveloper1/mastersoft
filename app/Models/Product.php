@@ -3,11 +3,13 @@
 namespace App\Models;
 
 use App\Models\Concerns\HasUniqueSlug;
+use App\Services\Erp\ImageMirror;
 use Database\Factories\ProductFactory;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Facades\Storage;
 use OwenIt\Auditing\Auditable as AuditableTrait;
 use OwenIt\Auditing\Contracts\Auditable;
 use Spatie\MediaLibrary\HasMedia;
@@ -46,14 +48,10 @@ class Product extends Model implements Auditable, HasMedia
             'deactivated_by_sync' => 'boolean',
             'is_featured' => 'boolean',
             'external_image_urls' => 'array',
+            'erp_image_paths' => 'array',
         ];
     }
 
-    /**
-     * ERP image URLs first, then images uploaded in the admin.
-     *
-     * @return list<string>
-     */
     protected static function booted(): void
     {
         // Any visibility change saved through the model (admin toggle or form, or the sync itself) is a
@@ -65,17 +63,38 @@ class Product extends Model implements Auditable, HasMedia
         });
     }
 
+    /**
+     * ERP images first (their copies on this server), then images uploaded in the admin.
+     *
+     * @return list<string>
+     */
     public function imageUrls(): array
     {
         return [
-            ...($this->external_image_urls ?? []),
+            ...$this->erpImageUrls(),
             ...$this->getMedia('images')->map(fn ($media) => $media->getUrl())->all(),
         ];
     }
 
     public function primaryImageUrl(): ?string
     {
-        return $this->external_image_urls[0] ?? ($this->getFirstMediaUrl('images') ?: null);
+        return $this->erpImageUrls()[0] ?? ($this->getFirstMediaUrl('images') ?: null);
+    }
+
+    /**
+     * ERP images in ERP order. One without a local copy yet is left out: the ERP host refuses
+     * images requested from the store, so linking it would only show a broken image.
+     *
+     * @return list<string>
+     */
+    private function erpImageUrls(): array
+    {
+        return collect($this->external_image_urls ?? [])
+            ->map(fn (string $url) => $this->erp_image_paths[ImageMirror::key($url)] ?? null)
+            ->filter()
+            ->map(fn (string $path) => Storage::disk(ImageMirror::DISK)->url($path))
+            ->values()
+            ->all();
     }
 
     public function registerMediaCollections(): void

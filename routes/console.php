@@ -11,3 +11,8 @@ Artisan::command('inspire', function () {
 Schedule::command('erp:sync-products')
     ->dailyAt(config('services.erp.sync_time', '03:00'))
     ->withoutOverlapping();
+
+// Hourly, so images from the nightly sync and from the admin sync button both get their local copy.
+Schedule::command('erp:sync-images')
+    ->hourlyAt(30)
+    ->withoutOverlapping();
