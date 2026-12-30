@@ -18,7 +18,7 @@ class SyncErpImages extends Command
         $this->info("Images downloaded: {$stats['downloaded']}, already stored: {$stats['kept']}, failed: {$stats['failed']}.");
 
         if ($stats['stopped']) {
-            $this->error('The run stopped early: '.ImageMirror::MAX_CONSECUTIVE_FAILURES.' images failed in a row, so the ERP host is probably blocking this server.');
+            $this->error('The run stopped early: '.ImageMirror::MAX_CONSECUTIVE_FAILURES.' requests failed in a row, so the ERP host may be blocking this server. The next run continues from here; see the log.');
         }
 
         return $stats['failed'] > 0 ? self::FAILURE : self::SUCCESS;

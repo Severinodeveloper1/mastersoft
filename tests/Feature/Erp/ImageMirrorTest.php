@@ -3,6 +3,7 @@
 namespace Tests\Feature\Erp;
 
 use App\Models\Product;
+use App\Services\Erp\ImageMirror;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -124,6 +125,39 @@ class ImageMirrorTest extends TestCase
         $this->artisan('erp:sync-images')->expectsOutputToContain('stopped')->assertFailed();
 
         Http::assertSentCount(10);
+    }
+
+    public function test_broken_images_never_keep_later_products_from_getting_theirs(): void
+    {
+        Http::fake(['*good*' => Http::response($this->png()), '*svg*' => Http::response('<svg/>'), '*' => Http::response('', 404)]);
+        foreach (range(1, 12) as $number) {
+            $this->productWithImages([str_replace('a.png', ($number % 2 ? 'gone' : 'svg').$number, self::URL)]);
+        }
+        $new = $this->productWithImages([str_replace('a.png', 'good.png', self::URL)]);
+
+        $this->artisan('erp:sync-images')->doesntExpectOutputToContain('stopped')->assertFailed();
+
+        $this->assertCount(1, $new->fresh()->imageUrls());
+    }
+
+    public function test_a_stopped_run_is_resumed_after_the_product_where_it_stopped(): void
+    {
+        Http::fake(['*good*' => Http::response($this->png()), '*' => Http::response('', 403)]);
+        $first = $this->productWithImages([str_replace('a.png', 'good0.png', self::URL)]);
+        foreach (range(1, 10) as $number) {
+            $this->productWithImages([str_replace('a.png', "blocked{$number}", self::URL)]);
+        }
+        $new = $this->productWithImages([str_replace('a.png', 'good.png', self::URL)]);
+
+        $this->artisan('erp:sync-images')->expectsOutputToContain('stopped')->assertFailed();
+        $this->assertSame([], $new->fresh()->imageUrls());
+        Storage::disk('public')->deleteDirectory('erp-images');
+
+        $this->artisan('erp:sync-images')->assertFailed();
+
+        $this->assertCount(1, $new->fresh()->imageUrls());
+        // The resumed run also wraps around to the products before the stop.
+        $this->assertTrue(Storage::disk('public')->exists($first->fresh()->erp_image_paths[ImageMirror::key($first->external_image_urls[0])]));
     }
 
     public function test_images_are_scheduled_hourly_without_overlapping(): void

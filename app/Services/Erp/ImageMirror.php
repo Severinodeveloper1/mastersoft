@@ -3,9 +3,11 @@
 namespace App\Services\Erp;
 
 use App\Models\Product;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\LazyCollection;
 use Throwable;
 
 /**
@@ -22,6 +24,12 @@ class ImageMirror
 
     /** This many failures in a row means the host is blocking us, not that single images are broken. */
     public const MAX_CONSECUTIVE_FAILURES = 10;
+
+    /** Id of the product where a run stopped, so the next one starts after it. */
+    private const RESUME_AFTER = 'erp-image-mirror-resume-after';
+
+    /** Exception code for one unusable image; the host did answer, so it is no sign of a block. */
+    private const BROKEN_IMAGE = 1;
 
     private const MAX_BYTES = 10 * 1024 * 1024;
 
@@ -53,7 +61,7 @@ class ImageMirror
         $stats = ['downloaded' => 0, 'kept' => 0, 'failed' => 0, 'stopped' => false];
         $consecutiveFailures = 0;
 
-        foreach (Product::query()->whereNotNull('external_image_urls')->lazyById(100) as $product) {
+        foreach ($this->products() as $product) {
             $paths = [];
 
             foreach ($product->external_image_urls as $url) {
@@ -78,7 +86,8 @@ class ImageMirror
                 } catch (Throwable $exception) {
                     Log::warning('ERP image not stored.', ['product_id' => $product->id, 'error' => $exception->getMessage()]);
                     $stats['failed']++;
-                    $stats['stopped'] = ++$consecutiveFailures >= self::MAX_CONSECUTIVE_FAILURES;
+                    $consecutiveFailures = $exception->getCode() === self::BROKEN_IMAGE ? 0 : $consecutiveFailures + 1;
+                    $stats['stopped'] = $consecutiveFailures >= self::MAX_CONSECUTIVE_FAILURES;
                 }
             }
 
@@ -89,6 +98,8 @@ class ImageMirror
             }
 
             if ($stats['stopped']) {
+                Cache::forever(self::RESUME_AFTER, $product->id);
+
                 break;
             }
         }
@@ -98,23 +109,41 @@ class ImageMirror
         return $stats;
     }
 
+    /**
+     * Every product with ERP images, starting after the one where the last run stopped and wrapping
+     * around, so the same failing images can never keep the rest of the catalog waiting.
+     *
+     * @return LazyCollection<int, Product>
+     */
+    private function products(): LazyCollection
+    {
+        $resumeAfter = (int) Cache::pull(self::RESUME_AFTER, 0);
+        $query = Product::query()->whereNotNull('external_image_urls');
+
+        return (clone $query)->where('id', '>', $resumeAfter)->lazyById(100)
+            ->concat((clone $query)->where('id', '<=', $resumeAfter)->lazyById(100));
+    }
+
     private function download(string $url, string $key): string
     {
         $response = Http::timeout(config('services.erp.timeout', 30))->get($url);
 
         if ($response->failed()) {
-            throw new ErpException("ERP image request failed with HTTP {$response->status()}.");
+            throw new ErpException("ERP image request failed with HTTP {$response->status()}.", in_array($response->status(), [404, 410]) ? self::BROKEN_IMAGE : 0);
         }
 
         $content = $response->body();
         if (strlen($content) > self::MAX_BYTES) {
-            throw new ErpException('ERP image is larger than 10 MB.');
+            throw new ErpException('ERP image is larger than 10 MB.', self::BROKEN_IMAGE);
         }
 
         // The content decides, not the headers: a block page can arrive as a 200 "image".
         $extension = self::EXTENSIONS[@getimagesizefromstring($content)[2] ?? null] ?? null;
         if ($extension === null) {
-            throw new ErpException('ERP image answer is not a JPEG, PNG, WebP or GIF image.');
+            // An HTML page instead of an image is how a block or challenge looks.
+            $isPage = str_contains(strtolower($response->header('Content-Type')), 'text/html');
+
+            throw new ErpException('ERP image answer is not a JPEG, PNG, WebP or GIF image.', $isPage ? 0 : self::BROKEN_IMAGE);
         }
 
         $path = self::DIRECTORY."/{$key}.{$extension}";
