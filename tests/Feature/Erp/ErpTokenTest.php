@@ -122,6 +122,23 @@ class ErpTokenTest extends TestCase
         $this->assertSame(2, $this->logins);
     }
 
+    public function test_an_error_inside_a_200_answer_renews_the_token_without_resending_a_quotation(): void
+    {
+        $this->read();
+        $this->rejected = ['token-1'];
+        $this->rejectStatus = 200;
+
+        try {
+            $this->create();
+            $this->fail('The quotation should have failed.');
+        } catch (ErpException) {
+        }
+        $this->assertSame(1, $this->quotationRequests());
+
+        $this->create();
+        $this->assertSame(2, $this->logins);
+    }
+
     public function test_the_token_is_not_stored_in_plain_text(): void
     {
         $cache = Cache::spy();

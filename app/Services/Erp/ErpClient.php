@@ -96,11 +96,12 @@ class ErpClient
         return true;
     }
 
+    /** Changes with the credentials; keyed with the app secret, so it reveals nothing about the password. */
     private function tokenKey(): string
     {
         $config = config('services.erp');
 
-        return 'erp-token-'.sha1(implode('|', [$config['base_url'] ?? '', $config['tenant'] ?? '', $config['username'] ?? '', $config['password'] ?? '', $config['application'] ?? '']));
+        return 'erp-token-'.hash_hmac('sha256', implode('|', [$config['base_url'] ?? '', $config['tenant'] ?? '', $config['username'] ?? '', $config['password'] ?? '', $config['application'] ?? '']), (string) config('app.key'));
     }
 
     /**
@@ -176,6 +177,9 @@ class ErpClient
         $data = $response->json('data');
 
         if ($response->json('status') !== 'success' || ! is_array($data)) {
+            // An error can also arrive as a 200; the token is dropped, but the record is not sent again.
+            rescue(fn () => Cache::forget($this->tokenKey()), report: false);
+
             throw new ErpException("ERP request {$path} did not succeed.");
         }
 
