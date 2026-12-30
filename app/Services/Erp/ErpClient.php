@@ -6,19 +6,48 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
 
 /**
  * Client for the Vesertech ERP API: catalog reads and quotation creation.
- * The token lives only in memory for one run.
+ *
+ * The token is kept, encrypted, until shortly before it expires and shared by every run. When a request
+ * fails with a reused token, the token is dropped and one new login is tried.
  */
 class ErpClient
 {
     public const CATALOG_CHANGED = 'The ERP catalog changed while it was being read; nothing was written. Try again.';
 
+    /** The token is renewed this long before it expires, so it does not run out halfway through a run. */
+    private const TOKEN_MARGIN_MINUTES = 10;
+
     private ?string $token = null;
 
+    /** Whether the token comes from an earlier login, so a failure may only mean it stopped working. */
+    private bool $tokenReused = false;
+
+    /**
+     * Makes a token available: the kept one while it lasts, a new one otherwise.
+     */
     public function login(): void
+    {
+        // Losing the kept token only costs a login, so a cache problem never stops the ERP work.
+        $this->token = rescue(function (): ?string {
+            $kept = Cache::get($this->tokenKey());
+
+            return is_string($kept) ? Crypt::decryptString($kept) : null;
+        }, report: false);
+        $this->tokenReused = $this->token !== null;
+
+        if ($this->token === null) {
+            $this->requestToken();
+        }
+    }
+
+    private function requestToken(): void
     {
         $config = config('services.erp');
 
@@ -39,6 +68,39 @@ class ErpClient
         }
 
         $this->token = $token;
+        $this->tokenReused = false;
+
+        // Without a valid expiry date the token is used for this run only.
+        $expires = rescue(fn () => Carbon::parse($response->json('expira') ?? 'now'), now(), report: false)
+            ->subMinutes(self::TOKEN_MARGIN_MINUTES);
+        if ($expires->isFuture()) {
+            rescue(fn () => Cache::put($this->tokenKey(), Crypt::encryptString($token), $expires), report: false);
+        }
+    }
+
+    /**
+     * Drops a token that no longer works and, when it came from an earlier login, gets a new one.
+     *
+     * @return bool whether there is a new token to repeat the request with
+     */
+    private function renewToken(): bool
+    {
+        rescue(fn () => Cache::forget($this->tokenKey()), report: false);
+
+        if (! $this->tokenReused) {
+            return false;
+        }
+
+        $this->requestToken();
+
+        return true;
+    }
+
+    private function tokenKey(): string
+    {
+        $config = config('services.erp');
+
+        return 'erp-token-'.sha1(implode('|', [$config['base_url'] ?? '', $config['tenant'] ?? '', $config['username'] ?? '', $config['password'] ?? '', $config['application'] ?? '']));
     }
 
     /**
@@ -82,8 +144,9 @@ class ErpClient
     }
 
     /**
-     * Creates a record. Never retried: a timeout or 5xx may come after the ERP already saved it,
-     * and resending would duplicate it.
+     * Creates a record. Never repeated after a timeout or 5xx: it may come after the ERP already saved
+     * the record, and resending would duplicate it. Only a 401 or 403 with a reused token is sent again,
+     * because the ERP refused it before doing any work.
      *
      * @return array<string, mixed> the response `data`
      */
@@ -93,7 +156,23 @@ class ErpClient
             throw new ErpException('ERP client is not logged in.');
         }
 
-        $response = $this->send(fn () => $this->request(retry: false)->withToken($this->token)->post($path, $payload), $path);
+        $post = fn () => $this->send(fn () => $this->request(retry: false)->withToken($this->token)->post($path, $payload), $path);
+
+        try {
+            $response = $post();
+        } catch (ErpException $exception) {
+            if (! in_array($exception->getCode(), [401, 403], true)) {
+                // The next run starts with a new token, but this request is not repeated.
+                rescue(fn () => Cache::forget($this->tokenKey()), report: false);
+
+                throw $exception;
+            }
+            if (! $this->renewToken()) {
+                throw $exception;
+            }
+            $response = $post();
+        }
+
         $data = $response->json('data');
 
         if ($response->json('status') !== 'success' || ! is_array($data)) {
@@ -109,10 +188,24 @@ class ErpClient
             throw new ErpException('ERP client is not logged in.');
         }
 
+        try {
+            return $this->read($path, $query);
+        } catch (ErpException $exception) {
+            // No code means the ERP never answered, which says nothing about the token.
+            if ($exception->getCode() === 0 || ! $this->renewToken()) {
+                throw $exception;
+            }
+
+            return $this->read($path, $query);
+        }
+    }
+
+    private function read(string $path, array $query): Response
+    {
         $response = $this->send(fn () => $this->request()->withToken($this->token)->get($path, $query), $path);
 
         if ($response->json('status') !== 'success') {
-            throw new ErpException("ERP request {$path} did not succeed.");
+            throw new ErpException("ERP request {$path} did not succeed.", $response->status());
         }
 
         return $response;
@@ -129,6 +222,8 @@ class ErpClient
 
     /**
      * @param  callable(): Response  $call
+     *
+     * @throws ErpException with the HTTP status as its code, or 0 when there was no answer
      */
     private function send(callable $call, string $what): Response
     {
@@ -139,7 +234,7 @@ class ErpClient
         }
 
         if ($response->failed()) {
-            throw new ErpException("ERP request {$what} failed with HTTP {$response->status()}.");
+            throw new ErpException("ERP request {$what} failed with HTTP {$response->status()}.", $response->status());
         }
 
         return $response;

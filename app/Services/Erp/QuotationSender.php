@@ -87,12 +87,13 @@ class QuotationSender
     }
 
     /**
-     * Login may try twice with a pause, then the POST runs once, each up to the configured timeout;
+     * The POST may be refused for its token, then login may try twice with a pause and the POST runs
+     * again, each up to the configured timeout;
      * the lock must outlive that whole send or a resend could race it.
      */
     private function lockSeconds(): int
     {
-        return 3 * (int) config('services.erp.timeout', 30) + 60;
+        return 4 * (int) config('services.erp.timeout', 30) + 60;
     }
 
     private function fail(Order $order, string $error): QuotationResult
